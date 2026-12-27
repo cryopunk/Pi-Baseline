@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Read-only local security snapshot for Raspberry Pi OS and Debian."""
+import argparse
+import datetime as dt
+import ipaddress
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "0.1.0"
+SCHEMA = 1
+TRUSTED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+MAX_FILE = 2 * 1024 * 1024
+STATES = {"ok", "attention", "unknown", "info"}
+SEVERITIES = {"info", "low", "medium", "high"}
+CHECK_IDS = {
+    "operating-system", "updates", "listening-services",
+    "ssh-defaults", "firewall", "accounts",
+}
+# Metadata age is informative, not a configuration change by itself.
+VOLATILE_FACTS = {"metadata_age_days"}
+SAFE_FIELD = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def read_local(path):
+    """Read a bounded regular file; no raw content is emitted."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            data = handle.read(MAX_FILE + 1)
+        return data.decode("utf-8") if len(data) <= MAX_FILE else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def run_command(name, args):
+    """Read-only commands, fixed executable search path, no shell or sudo."""
+    binary = shutil.which(name, path=TRUSTED_PATH)
+    if not binary:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, *args], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            encoding="utf-8", errors="replace", timeout=15,
+            env={"PATH": TRUSTED_PATH, "LC_ALL": "C", "LANG": "C"},
+            check=False,
+        )
+        if result.returncode or len(result.stdout) > MAX_FILE:
+            return None
+        return result.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def finding(key, state, severity, summary, facts, recommendation):
+    return dict(id=key, state=state, severity=severity, summary=summary,
+                facts=facts, recommendation=recommendation)
+
+
+def clean_token(value, fallback="unknown"):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", value) else fallback
+
+
+def parse_os(raw):
+    fields = {}
+    if raw:
+        for line in raw.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key in {"ID", "VERSION_ID", "VERSION_CODENAME"}:
+                try:
+                    parts = shlex.split(value, posix=True)
+                    if len(parts) == 1:
+                        fields[key] = clean_token(parts[0])
+                except ValueError:
+                    pass
+    return fields
+
+
+def os_check(raw, model=None, machine=None):
+    fields = parse_os(raw)
+    os_id = fields.get("ID", "unknown")
+    codename = fields.get("VERSION_CODENAME", "unknown")
+    facts = {"distribution": os_id, "release": fields.get("VERSION_ID", "unknown"),
+             "codename": codename,
+             "architecture": clean_token(machine),
+             "raspberry_pi_detected": (None if model is None else "Raspberry Pi" in model)}
+    if os_id == "unknown" or codename == "unknown":
+        return finding("operating-system", "unknown", "medium",
+                       "OS release could not be identified.", facts,
+                       "Check /etc/os-release and the vendor's current support status.")
+    if os_id in {"debian", "raspbian"} and codename in {"bookworm", "trixie"}:
+        return finding("operating-system", "info", "info",
+                       "Recognized Debian/Raspberry Pi OS target release.", facts,
+                       "Confirm current security support for your OS, board and repositories.")
+    return finding("operating-system", "attention", "medium",
+                   "Release is outside the tested target family.", facts,
+                   "Review vendor support and use a maintained OS; this is not an EOL determination.")
+
+
+def metadata_age(now=None, stamp=Path("/var/lib/apt/periodic/update-success-stamp"),
+                 lists=Path("/var/lib/apt/lists")):
+    """Conservative cache age estimate; file mtimes are not proof of last refresh."""
+    now = time.time() if now is None else now
+    # Prefer successful periodic-update stamp, when present.
+    try:
+        timestamp = stamp.stat().st_mtime
+        source = "periodic_stamp"
+    except OSError:
+        timestamps = []
+        try:
+            for item in lists.iterdir():
+                if item.name.endswith(("_InRelease", "_Release")) and item.is_file():
+                    timestamps.append(item.stat().st_mtime)
+        except OSError:
+            pass
+        # Oldest observed repository metadata time avoids overlooking stale sources.
+        if not timestamps:
+            return None, "unavailable"
+        timestamp, source = min(timestamps), "oldest_release_mtime"
+    if timestamp > now:
+        return None, source
+    return int((now - timestamp) // 86400), source
+
+
+def updates_check(raw, age, source):
+    candidates = None
+    if raw is not None:
+        lines = raw.splitlines()
+        # APT's output format is not a stable machine API; don't claim zero on
+        # a format we do not understand.
+        if lines and lines[0].startswith("Listing..."):
+            body = [x for x in lines[1:] if x.strip()]
+            if all(re.match(r"^[^\s/]+/\S+\s+\S+\s+\S+\s+\[upgradable from:", l) for l in body):
+                candidates = len(body)
+    freshness = "unknown" if age is None else ("stale" if age >= 7 else "recent_estimate")
+    facts = {"cached_upgrade_candidates": candidates, "metadata_age_days": age,
+             "metadata_age_source": source, "freshness": freshness}
+    if candidates is None or freshness != "recent_estimate":
+        return finding("updates", "unknown", "medium",
+                       "Cached update information is incomplete or potentially stale.",
+                       facts, "When appropriate, run sudo apt update yourself, then review apt list --upgradable.")
+    if candidates:
+        return finding("updates", "attention", "medium",
+                       "Local APT cache lists available upgrades.", facts,
+                       "Review and apply trusted updates manually; check which updates address security issues.")
+    return finding("updates", "info", "info",
+                   "No upgrades listed in recent-looking local metadata.", facts,
+                   "This is not proof of security patch completeness; refresh metadata and review trusted advisories.")
+
+
+def address_scope(address):
+    address = address.strip("[]")
+    if address in {"*", "0.0.0.0", "::"}:
+        return "wildcard"
+    address = address.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return "unknown"
+    # Include IPv4-mapped loopback addresses.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return "loopback" if ip.is_loopback else "non_loopback"
+
+
+def parse_sockets(raw):
+    if raw is None:
+        return None
+    rows = set()
+    for line in raw.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) < 6 or fields[0] not in {"tcp", "udp"}:
+            return None
+        # ss -H -lntu: Netid State Recv-Q Send-Q Local Peer
+        address, sep, port = fields[4].rpartition(":")
+        if not sep or not port.isdecimal() or not 0 <= int(port) <= 65535:
+            return None
+        rows.add((fields[0], int(port), address_scope(address)))
+    return [dict(protocol=p, port=n, scope=s) for p, n, s in sorted(rows)]
+
+
+def services_check(raw):
+    sockets = parse_sockets(raw)
+    if sockets is None:
+        return finding("listening-services", "unknown", "medium",
+                       "Could not inspect local TCP/UDP listeners.", {},
+                       "Run ss -lntu manually; check iproute2 is installed.")
+    exposed = [x for x in sockets if x["scope"] != "loopback"]
+    facts = {"bindings": sockets, "non_loopback_bindings": len(exposed)}
+    if exposed:
+        return finding("listening-services", "attention", "medium",
+                       "Non-loopback or unclassified listeners merit review.", facts,
+                       "Review the purpose of each listed port and its firewall access; binding alone does not prove reachability.")
+    return finding("listening-services", "info", "info",
+                   "No non-loopback TCP/UDP listeners observed.", facts,
+                   "Review namespace, Unix-socket and transient services separately if relevant.")
+
+
+SSH_VALUES = {
+    "permitrootlogin": {"yes", "no", "prohibit-password", "without-password", "forced-commands-only"},
+    "passwordauthentication": {"yes", "no"},
+    "kbdinteractiveauthentication": {"yes", "no"},
+    "permitemptypasswords": {"yes", "no"},
+    "pubkeyauthentication": {"yes", "no"},
+}
+
+
+def ssh_check(raw):
+    facts = {}
+    if raw is not None:
+        for line in raw.splitlines():
+            pair = line.split(None, 1)
+            if len(pair) == 2 and pair[0] in SSH_VALUES and pair[1] in SSH_VALUES[pair[0]]:
+                facts[pair[0]] = pair[1]
+    if any(key not in facts for key in SSH_VALUES):
+        return finding("ssh-defaults", "unknown", "medium",
+                       "Effective SSH defaults unavailable or incomplete.", facts,
+                       "If SSH is installed and enabled, inspect sudo sshd -T yourself; no privileges are requested by this tool.")
+    flags = []
+    if facts["permitemptypasswords"] == "yes":
+        flags.append("empty-password authentication")
+    if facts["permitrootlogin"] != "no":
+        flags.append("some direct root SSH login")
+    if facts["passwordauthentication"] == "yes":
+        flags.append("password authentication")
+    if facts["kbdinteractiveauthentication"] == "yes":
+        flags.append("keyboard-interactive authentication")
+    if flags:
+        return finding("ssh-defaults", "attention",
+                       "high" if facts["permitemptypasswords"] == "yes" or facts["permitrootlogin"] == "yes" else "medium",
+                       "SSH global defaults permit " + ", ".join(flags) + ".", facts,
+                       "Review /etc/ssh/sshd_config and drop-ins; establish and test key-based alternate access before restricting login.")
+    return finding("ssh-defaults", "info", "info",
+                   "Observed SSH global defaults limit root and interactive password access.", facts,
+                   "Review Match blocks, key handling, allowlists and listen addresses separately.")
+
+
+def firewall_check(raw):
+    try:
+        data = json.loads(raw) if raw is not None else None
+        objects = data["nftables"]
+        if not isinstance(objects, list) or not all(isinstance(x, dict) for x in objects):
+            raise ValueError
+    except (TypeError, ValueError, KeyError):
+        return finding("firewall", "unknown", "medium",
+                       "nftables ruleset unavailable or not readable.", {},
+                       "Inspect sudo nft list ruleset yourself; legacy iptables or another manager may be active.")
+    chains = []
+    for item in objects:
+        chain = item.get("chain")
+        if isinstance(chain, dict) and chain.get("hook") == "input":
+            family = chain.get("family")
+            policy = chain.get("policy")
+            chains.append({"family": family if family in {"inet", "ip", "ip6", "bridge", "arp", "netdev"} else "other",
+                           "policy": policy if policy in {"accept", "drop"} else "unknown"})
+    # Only aggregate policies, never names, rules, comments or addresses.
+    drop_families = {c["family"] for c in chains if c["policy"] == "drop"}
+    both = "inet" in drop_families or {"ip", "ip6"} <= drop_families
+    facts = {"input_base_chains": sorted(chains, key=lambda x: (x["family"], x["policy"])),
+             "rules_count": sum("rule" in item for item in objects),
+             "default_drop_ipv4_and_ipv6_observed": both}
+    return finding("firewall", "info" if both else "attention", "info" if both else "medium",
+                   "IPv4/IPv6 input default-drop base chains observed." if both else
+                   "No default-drop input chains for both IP families observed.", facts,
+                   "Review actual rules and IPv4/IPv6 handling (including rule-based defaults, other firewall managers and forwarding); chain policy alone does not prove protection.")
+
+
+def accounts_check(passwd, group):
+    if passwd is None or group is None:
+        return finding("accounts", "unknown", "medium",
+                       "Local account or group database unavailable.", {},
+                       "Review local administrative access and external identity providers manually.")
+    try:
+        users = []
+        for line in passwd.splitlines():
+            if not line.strip():
+                continue
+            val = line.split(":")
+            if len(val) != 7:
+                raise ValueError
+            users.append((val[0], int(val[2]), int(val[3]), val[6]))
+        admin_gids, admin_members = set(), set()
+        for line in group.splitlines():
+            if not line.strip():
+                continue
+            val = line.split(":")
+            if len(val) != 4:
+                raise ValueError
+            if val[0] in {"sudo", "wheel"}:
+                admin_gids.add(int(val[2]))
+                admin_members.update(x for x in val[3].split(",") if x)
+        admin_members.update(name for name, _, gid, _ in users if gid in admin_gids)
+        uid0 = sum(uid == 0 for _, uid, _, _ in users)
+        interactive = sum(1000 <= uid < 65534 and bool(shell) and
+                          Path(shell).name not in {"false", "nologin", "sync", "shutdown", "halt"}
+                          for _, uid, _, shell in users)
+        facts = {"uid_zero_accounts": uid0, "sudo_or_wheel_members": len(admin_members),
+                 "non_system_interactive_shell_accounts": interactive}
+    except ValueError:
+        return finding("accounts", "unknown", "medium",
+                       "Account or group database format could not be evaluated.", {},
+                       "Review local account and admin membership manually.")
+    abnormal = uid0 != 1
+    return finding("accounts", "attention" if abnormal else "info",
+                   "high" if abnormal else "info",
+                   "Unexpected count of UID 0 entries." if abnormal else "Local account and administrator counts recorded.",
+                   facts, "Verify every privileged account, sudoers entry, authorized key and external identity; counts are not proof of authorized access.")
+
+
+def collect():
+    age, source = metadata_age()
+    return {
+        "schema_version": SCHEMA, "tool_version": VERSION,
+        "captured_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "findings": [
+            os_check(read_local("/etc/os-release"), read_local("/proc/device-tree/model"), platform.machine()),
+            updates_check(run_command("apt", ["-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=", "list", "--upgradable"]), age, source),
+            services_check(run_command("ss", ["-H", "-lntu"])),
+            ssh_check(run_command("sshd", ["-T"])),
+            firewall_check(run_command("nft", ["-j", "list", "ruleset"])),
+            accounts_check(read_local("/etc/passwd"), read_local("/etc/group")),
+        ],
+    }
+
+
+def write_snapshot(path, report):
+    # Exclusive creation refuses existing files/symlinks. No directories created.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def load_snapshot(path):
+    raw = read_local(path)
+    if raw is None:
+        raise ValueError("cannot read a bounded regular UTF-8 baseline file")
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA:
+        raise ValueError("unsupported snapshot schema")
+    records = data.get("findings")
+    if not isinstance(records, list) or len(records) != len(CHECK_IDS):
+        raise ValueError("expected all known baseline checks")
+    result = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("invalid check")
+        key = record.get("id")
+        if not isinstance(key, str) or key not in CHECK_IDS or key in result:
+            raise ValueError("invalid or duplicate check ID")
+        state, severity, facts = record.get("state"), record.get("severity"), record.get("facts")
+        if not isinstance(state, str) or state not in STATES or not isinstance(severity, str) or severity not in SEVERITIES:
+            raise ValueError("invalid state/severity")
+        if not isinstance(facts, dict) or not all(SAFE_FIELD.fullmatch(k) for k in facts):
+            raise ValueError("invalid facts")
+        result[key] = {"state": state, "severity": severity, "facts": facts}
+    return result
+
+
+def diff_reports(before, after):
+    changes = []
+    for key in sorted(CHECK_IDS):
+        a, b = before[key], after[key]
+        fields = [k for k in sorted(set(a["facts"]) | set(b["facts"])) if k not in VOLATILE_FACTS
+                  and (k not in a["facts"] or k not in b["facts"] or a["facts"][k] != b["facts"][k])]
+        if fields or a["state"] != b["state"] or a["severity"] != b["severity"]:
+            changes.append({"id": key, "previous_state": a["state"], "current_state": b["state"],
+                            "previous_severity": a["severity"], "current_severity": b["severity"],
+                            "changed_fields": fields})
+    return {"schema_version": SCHEMA, "changes": changes}
+
+
+def print_audit(report):
+    print("Pi Baseline | local read-only snapshot")
+    print("Status: attention = review, unknown = unavailable, info = observation. Not a security certificate.")
+    for f in report["findings"]:
+        print(f"\n[{f['state'].upper()} / {f['severity']}] {f['id']}: {f['summary']}")
+        print("  observations:", json.dumps(f["facts"], ensure_ascii=True, sort_keys=True))
+        print("  review:", f["recommendation"])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    sub = parser.add_subparsers(dest="command", required=True)
+    audit = sub.add_parser("audit", help="collect current local observations")
+    audit.add_argument("--json", action="store_true", help="write sanitized JSON to stdout")
+    audit.add_argument("--save", metavar="FILE", help="create a new private snapshot file (0600; no overwrite)")
+    audit.add_argument("--fail-on-attention", action="store_true", help="exit 1 if an attention finding exists")
+    diff = sub.add_parser("diff", help="compare two explicitly saved snapshots")
+    diff.add_argument("baseline", metavar="BASELINE")
+    diff.add_argument("current", metavar="CURRENT")
+    diff.add_argument("--json", action="store_true", help="write changed checks/field names, not raw previous values")
+    diff.add_argument("--fail-on-change", action="store_true", help="exit 1 on configuration change")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "audit":
+            report = collect()
+            if args.save:
+                write_snapshot(args.save, report)
+            if args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print_audit(report)
+            return int(args.fail_on_attention and any(f["state"] == "attention" for f in report["findings"]))
+        result = diff_reports(load_snapshot(args.baseline), load_snapshot(args.current))
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            if not result["changes"]:
+                print("No tracked configuration changes.")
+            for change in result["changes"]:
+                print(f"{change['id']}: {change['previous_state']} -> {change['current_state']} "
+                      + f"(severity {change['previous_severity']} -> {change['current_severity']}); "
+                      + "changed fields: " + (", ".join(change["changed_fields"]) or "state/severity only"))
+        return int(args.fail_on_change and bool(result["changes"]))
+    except (OSError, ValueError, TypeError, RecursionError):
+        print("pi-baseline: snapshot operation failed (invalid/unreadable input or existing/unwritable output)", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
